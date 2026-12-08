@@ -109,7 +109,45 @@ class HashChainLedger(LedgerBackend):
     def entries(self) -> list[dict]:
         return list(self._entries)
 
-    def verify(self) -> VerifyResult:
+    # -- checkpoints (detect truncation of the tail) -----------------------
+    def write_checkpoint(self, path: str) -> dict:
+        """Save a signed (count, head_hash) snapshot to a SEPARATE file.
+
+        A hash chain alone cannot notice that its last entries were deleted,
+        because the shorter chain is still internally consistent. The checkpoint
+        remembers how long the chain was and what its last hash was.
+        """
+        head = self._entries[-1]["entry_hash"] if self._entries else GENESIS_PREV
+        body = {"count": len(self._entries), "head_hash": head}
+        sig = self._priv.sign(_canonical(body).encode("utf-8")).hex()
+        cp = {**body, "signature": sig}
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(cp, fh)
+        return cp
+
+    def _check_checkpoint(self, path: str) -> VerifyResult | None:
+        """Return a failing VerifyResult, or None if the checkpoint is satisfied."""
+        n = len(self._entries)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                cp = json.load(fh)
+            sig = bytes.fromhex(cp["signature"])
+            body = {"count": cp["count"], "head_hash": cp["head_hash"]}
+            self._pub.verify(sig, _canonical(body).encode("utf-8"))
+        except (OSError, ValueError, KeyError, InvalidSignature):
+            return VerifyResult(False, n, None,
+                                "checkpoint missing, unreadable or forged")
+        if n < cp["count"]:
+            return VerifyResult(False, n, n,
+                                f"log truncated: {n} entries but checkpoint "
+                                f"recorded {cp['count']}")
+        if cp["count"] > 0 and self._entries[cp["count"] - 1]["entry_hash"] != cp["head_hash"]:
+            return VerifyResult(False, n, cp["count"] - 1,
+                                "entry does not match checkpoint head hash")
+        return None
+
+    def verify(self, checkpoint_path: str | None = None) -> VerifyResult:
         prev = GENESIS_PREV
         for i, e in enumerate(self._entries):
             # 1. index + linkage
@@ -136,4 +174,8 @@ class HashChainLedger(LedgerBackend):
                 return VerifyResult(False, len(self._entries), i,
                                     "invalid signature")
             prev = e["entry_hash"]
+        if checkpoint_path is not None:
+            failure = self._check_checkpoint(checkpoint_path)
+            if failure is not None:
+                return failure
         return VerifyResult(True, len(self._entries))
